@@ -35,6 +35,9 @@ jobs:
           git ls-files | tree --fromfile --noreport > tree
           git ls-files | tree --fromfile --noreport -J > tree.json
 
+          ls -lh tree tree.json
+          cat tree
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
