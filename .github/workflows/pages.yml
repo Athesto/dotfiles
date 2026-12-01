@@ -32,8 +32,8 @@ jobs:
 
       - name: Generate file tree
         run: |
-          git ls-files | tree --fromfile --noreport > tree
-          git ls-files | tree --fromfile --noreport -J > tree.json
+          git ls-files | tree -a --fromfile --noreport > tree
+          git ls-files | tree -a --fromfile --noreport -J > tree.json
 
           ls -lh tree tree.json
           cat tree
