@@ -17,7 +17,7 @@
 
 local M = {}
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 local LICENSE = "MIT"
 local AUTHOR = "Athesto"
 local REPO_URL = "https://github.com/Athesto/dotfiles/tree/main/vlc/extensions"
@@ -30,6 +30,8 @@ local MIN_RATE_STEP = 0.05
 local MAX_RATE_STEP = 1.00
 local MIN_RATE = 0.25
 local MAX_RATE = 4.00
+local PRESET_COUNT = 4
+local DEFAULT_SPEED_PRESETS = { 0.50, 0.75, 1.50, 2.00 }
 local MAX_STATUS_CHARS = 30
 local MAX_CHAPTER_CHARS = 50
 local MAX_SUB_CHARS = 26
@@ -41,6 +43,7 @@ local subtitles = {}
 local chapter_source = "none" -- "vlc" | "cap" | "none"
 local page_size = DEFAULT_PAGE_SIZE
 local rate_step = DEFAULT_RATE_STEP
+local speed_presets = { 0.50, 0.75, 1.50, 2.00 }
 local current_page = 1
 local last_uri = nil
 local active_view = "main" -- "main" | "settings" | "about"
@@ -175,28 +178,27 @@ function M._rebuild_dialog(name, active_idx)
         row = row + 1
     end
 
-    -- Speed presets row: 0.5x 0.8x 0.9x | 1x (centered above ▶ ❚❚) | 1.25x 1.5x 2x
-    dlg:add_button("0.5x", function() M.set_rate(0.50) end, 1, row, 1, 1)
-    dlg:add_button("0.8x", function() M.set_rate(0.80) end, 2, row, 1, 1)
-    dlg:add_button("0.9x", function() M.set_rate(0.90) end, 3, row, 1, 1)
+    -- Speed row: preset1 preset2 − | 1x (centered above ▶ ❚❚) | + preset3 preset4
+    local p = speed_presets
+    dlg:add_button(M._format_preset(p[1]), function() M.set_rate(p[1]) end, 1, row, 1, 1)
+    dlg:add_button(M._format_preset(p[2]), function() M.set_rate(p[2]) end, 2, row, 1, 1)
+    dlg:add_button("−", function() M.step_rate(-rate_step) end, 3, row, 1, 1)
     dlg:add_button("1x", function() M.set_rate(1.00) end, 4, row, 1, 1)
-    dlg:add_button("1.25x", function() M.set_rate(1.25) end, 5, row, 1, 1)
-    dlg:add_button("1.5x", function() M.set_rate(1.50) end, 6, row, 1, 1)
-    dlg:add_button("2x", function() M.set_rate(2.00) end, 7, row, 1, 1)
+    dlg:add_button("+", function() M.step_rate(rate_step) end, 5, row, 1, 1)
+    dlg:add_button(M._format_preset(p[3]), function() M.set_rate(p[3]) end, 6, row, 1, 1)
+    dlg:add_button(M._format_preset(p[4]), function() M.set_rate(p[4]) end, 7, row, 1, 1)
     row = row + 1
 
-    -- Transport row: -30s -10s ◀◀ (-step) | ▶ ❚❚ | ▶▶ (+step) +10s +30s
+    -- Transport row: -30s -10s  [gap]  ▶ ❚❚  [gap]  +10s +30s
     dlg:add_button("-30s", function() M.seek_by(-30) end, 1, row, 1, 1)
     dlg:add_button("-10s", function() M.seek_by(-10) end, 2, row, 1, 1)
-    dlg:add_button("◀◀", function() M.step_rate(-rate_step) end, 3, row, 1, 1)
     dlg:add_button("▶ ❚❚", M.toggle_play_pause, 4, row, 1, 1)
-    dlg:add_button("▶▶", function() M.step_rate(rate_step) end, 5, row, 1, 1)
     dlg:add_button("+10s", function() M.seek_by(10) end, 6, row, 1, 1)
     dlg:add_button("+30s", function() M.seek_by(30) end, 7, row, 1, 1)
     row = row + 1
 
-    -- Bottom row: Sub -> (1) + Subtitles (2-4) + buffer (5-6) + speed readout (7)
-    dlg:add_button("Sub →", M.apply_subtitle, 1, row, 1, 1)
+    -- Bottom row: Sub ✓ (1) + Subtitles (2-4) + buffer (5-6) + speed readout (7)
+    dlg:add_button("Sub ✓", M.apply_subtitle, 1, row, 1, 1)
     widgets.sub_dropdown = dlg:add_dropdown(2, row, 3, 1)
     M._render_subtitles(input)
     widgets.speed_label = dlg:add_label(M._format_speed_text(input), 7, row, 1, 1)
@@ -228,9 +230,15 @@ function M._build_settings_dialog()
     dlg:add_label("Speed step (0.05-1):", 1, 3, 2, 1)
     widgets.step_input = dlg:add_text_input(M._format_step(rate_step), 3, 3, 1, 1)
 
-    dlg:add_button("← Back", M.return_to_main, 1, 4, 1, 1)
-    dlg:add_button("Save", M.save_settings, 3, 4, 1, 1)
-    widgets.settings_msg = dlg:add_label("", 1, 5, 3, 1)
+    dlg:add_label("4 speeds (0.25-4, CSV):", 1, 4, 2, 1)
+    widgets.presets_input = dlg:add_text_input(
+        M._format_presets(speed_presets), 3, 4, 1, 1
+    )
+
+    dlg:add_button("← Back", M.return_to_main, 1, 5, 1, 1)
+    dlg:add_button("Defaults", M.reset_settings_defaults, 2, 5, 1, 1)
+    dlg:add_button("Save", M.save_settings, 3, 5, 1, 1)
+    widgets.settings_msg = dlg:add_label("", 1, 6, 3, 1)
 
     if dlg.show then
         pcall(dlg.show, dlg)
@@ -306,19 +314,50 @@ function M.open_repo()
     os.execute('xdg-open "' .. REPO_URL .. '" >/dev/null 2>&1 &')
 end
 
+function M.reset_settings_defaults()
+    if widgets.page_input then
+        local page_txt = tostring(DEFAULT_PAGE_SIZE)
+        pcall(widgets.page_input.set_text, widgets.page_input, page_txt)
+    end
+    if widgets.step_input then
+        local step_txt = M._format_step(DEFAULT_RATE_STEP)
+        pcall(widgets.step_input.set_text, widgets.step_input, step_txt)
+    end
+    if widgets.presets_input then
+        local presets_txt = M._format_presets(DEFAULT_SPEED_PRESETS)
+        pcall(widgets.presets_input.set_text, widgets.presets_input, presets_txt)
+    end
+    if widgets.settings_msg then
+        widgets.settings_msg:set_text("Defaults loaded. Click Save to apply.")
+    end
+    M._update_dialog()
+end
+
 function M.save_settings()
-    if not (widgets.page_input and widgets.step_input) then
+    if not (widgets.page_input and widgets.step_input and widgets.presets_input) then
         return
     end
     local ok_p, raw_page = pcall(widgets.page_input.get_text, widgets.page_input)
     local ok_s, raw_step = pcall(widgets.step_input.get_text, widgets.step_input)
+    local ok_r, raw_presets = pcall(
+        widgets.presets_input.get_text, widgets.presets_input
+    )
     local clean_step = ok_s and M._trim(raw_step):gsub(",", ".") or ""
     local parsed_page = ok_p and tonumber(M._trim(raw_page)) or nil
     local parsed_step = tonumber(clean_step)
 
-    if not parsed_page or not parsed_step then
+    if not parsed_page or parsed_page <= 0 or not parsed_step or parsed_step <= 0 then
         if widgets.settings_msg then
-            widgets.settings_msg:set_text("Enter valid numeric values.")
+            widgets.settings_msg:set_text("Enter valid positive numeric values.")
+            M._update_dialog()
+        end
+        return
+    end
+
+    local parsed_presets, presets_err = M._parse_speed_presets(ok_r and raw_presets or "")
+    if not parsed_presets then
+        if widgets.settings_msg then
+            widgets.settings_msg:set_text(presets_err)
             M._update_dialog()
         end
         return
@@ -326,6 +365,7 @@ function M.save_settings()
 
     page_size = M._clamp_page_size(parsed_page)
     rate_step = M._clamp_rate_step(parsed_step)
+    speed_presets = parsed_presets
     local saved = M._save_config()
     if not saved and widgets.settings_msg then
         widgets.settings_msg:set_text("Applied for session (could not write .conf).")
@@ -638,6 +678,52 @@ function M._format_step(val)
     return (string.format("%.2f", val):gsub("0+$", ""):gsub("%.$", ""))
 end
 
+function M._format_preset(val)
+    return M._format_step(val) .. "x"
+end
+
+function M._format_presets(list)
+    local parts = {}
+    for i = 1, PRESET_COUNT do
+        parts[i] = M._format_step(list[i] or DEFAULT_SPEED_PRESETS[i])
+    end
+    return table.concat(parts, ", ")
+end
+
+function M._copy_presets(list)
+    local copy = {}
+    for i = 1, PRESET_COUNT do
+        copy[i] = list[i] or DEFAULT_SPEED_PRESETS[i]
+    end
+    return copy
+end
+
+function M._parse_speed_presets(raw)
+    if type(raw) ~= "string" then
+        return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.75, 1.5, 2"
+    end
+    local parsed = {}
+    for token in (raw .. ","):gmatch("([^,]*),") do
+        local clean = M._trim(token):gsub("[xX]$", "")
+        if clean == "" then
+            return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.75, 1.5, 2"
+        end
+        if clean:match("^[+-]") then
+            return nil, "Use positive speeds (0.25-4), no +/- signs."
+        end
+        local num = tonumber(clean)
+        if not num or num ~= num or num < MIN_RATE or num > MAX_RATE then
+            return nil, "Each speed must be between 0.25 and 4."
+        end
+        parsed[#parsed + 1] = math.floor(num * 100 + 0.5) / 100
+    end
+    if #parsed ~= PRESET_COUNT then
+        return nil, "Enter exactly 4 speeds separated by commas."
+    end
+    table.sort(parsed)
+    return parsed, nil
+end
+
 function M._is_macos()
     local plist = io.open("/System/Library/CoreServices/SystemVersion.plist", "r")
     if plist then
@@ -669,6 +755,7 @@ end
 function M._load_config()
     page_size = DEFAULT_PAGE_SIZE
     rate_step = DEFAULT_RATE_STEP
+    speed_presets = M._copy_presets(DEFAULT_SPEED_PRESETS)
 
     local env_page = tonumber(os.getenv("VLC_NAV_PAGE_SIZE") or "")
     if env_page then
@@ -686,6 +773,11 @@ function M._load_config()
                         page_size = M._clamp_page_size(tonumber(val))
                     elseif key == "rate_step" and tonumber(val) then
                         rate_step = M._clamp_rate_step(tonumber(val))
+                    elseif key == "speed_presets" then
+                        local parsed = M._parse_speed_presets(val)
+                        if parsed then
+                            speed_presets = parsed
+                        end
                     end
                 end
             end
@@ -716,6 +808,7 @@ function M._save_config()
     file:write("# Local preferences for VLC Navigation extension\n")
     file:write(string.format("page_size=%d\n", page_size))
     file:write(string.format("rate_step=%s\n", M._format_step(rate_step)))
+    file:write(string.format("speed_presets=%s\n", M._format_presets(speed_presets)))
     file:close()
     return true
 end
