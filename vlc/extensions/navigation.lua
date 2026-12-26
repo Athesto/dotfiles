@@ -1,6 +1,6 @@
 -- Navigation — VLC 3.x Lua Extension
--- Compact panel for chapters (embedded or .cap.txt sidecar), playback speed,
--- quick seeks, and subtitle track selection, with persistent local settings.
+-- Compact panel for chapters, persistent .cap.txt bookmarks, customizable playback
+-- speed presets, quick seeks, and subtitle switching, with local settings.
 --
 -- Author:  Athesto
 -- License: MIT
@@ -17,7 +17,7 @@
 
 local M = {}
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local LICENSE = "MIT"
 local AUTHOR = "Athesto"
 local REPO_URL = "https://github.com/Athesto/dotfiles/tree/main/vlc/extensions"
@@ -25,16 +25,20 @@ local REPO_URL = "https://github.com/Athesto/dotfiles/tree/main/vlc/extensions"
 local DEFAULT_PAGE_SIZE = 12
 local MIN_PAGE_SIZE = 1
 local MAX_PAGE_SIZE = 50
-local DEFAULT_RATE_STEP = 0.25
+local DEFAULT_RATE_STEP = 0.10
 local MIN_RATE_STEP = 0.05
 local MAX_RATE_STEP = 1.00
 local MIN_RATE = 0.25
 local MAX_RATE = 4.00
+local MIN_RATE_PCT = 25
+local MAX_RATE_PCT = 400
+local RATE_SYNC_TOLERANCE = 0.02
 local PRESET_COUNT = 4
-local DEFAULT_SPEED_PRESETS = { 0.50, 0.75, 1.50, 2.00 }
-local MAX_STATUS_CHARS = 30
-local MAX_CHAPTER_CHARS = 50
-local MAX_SUB_CHARS = 26
+local DEFAULT_SPEED_PRESETS = { 0.50, 0.80, 1.50, 2.00 }
+local MAX_STATUS_CHARS = 22
+local MAX_CHAPTER_CHARS = 48
+local MAX_SUB_CHARS = 34
+local MAX_BOOKMARK_CHARS = 28
 
 local dlg = nil
 local widgets = {}
@@ -43,10 +47,14 @@ local subtitles = {}
 local chapter_source = "none" -- "vlc" | "cap" | "none"
 local page_size = DEFAULT_PAGE_SIZE
 local rate_step = DEFAULT_RATE_STEP
-local speed_presets = { 0.50, 0.75, 1.50, 2.00 }
+local speed_presets = { 0.50, 0.80, 1.50, 2.00 }
 local current_page = 1
 local last_uri = nil
-local active_view = "main" -- "main" | "settings" | "about"
+local last_rate_pct = nil
+local bookmark_cap_path = nil
+local bookmark_seconds = 0
+local bookmark_items = {}
+local active_view = "main" -- "main" | "bookmarks" | "settings"
 
 function M.descriptor()
     return {
@@ -54,9 +62,9 @@ function M.descriptor()
         version = VERSION,
         author = AUTHOR,
         url = REPO_URL,
-        shortdesc = "Chapters, speed, and subtitles panel",
-        description = "Compact VLC panel for chapters (embedded or .cap.txt), " ..
-            "playback speed presets, quick seeks, and subtitle switching.",
+        shortdesc = "Chapters, bookmarks, speed & subtitles",
+        description = "Compact VLC panel for chapters, persistent .cap.txt " ..
+            "bookmarks, customizable speed presets, quick seeks, and subtitles.",
         capabilities = { "input-listener", "meta-listener" }
     }
 end
@@ -83,6 +91,10 @@ function M.deactivate()
     chapter_source = "none"
     current_page = 1
     last_uri = nil
+    last_rate_pct = nil
+    bookmark_cap_path = nil
+    bookmark_seconds = 0
+    bookmark_items = {}
     active_view = "main"
 end
 
@@ -98,6 +110,7 @@ function M.input_changed()
         return
     end
     current_page = 1
+    last_rate_pct = nil
     M.refresh_all()
 end
 
@@ -109,6 +122,7 @@ function M.meta_changed()
     local uri = M._get_item_info()
     if uri ~= last_uri then
         current_page = 1
+        last_rate_pct = nil
         M.refresh_all()
         return
     end
@@ -121,7 +135,7 @@ function M.meta_changed()
 end
 
 ----------------------------------------------------------------------------------------
--- UI LAYOUTS (main panel, settings view, about view)
+-- UI LAYOUTS (main panel, bookmarks view, settings view)
 ----------------------------------------------------------------------------------------
 
 function M._rebuild_dialog(name, active_idx)
@@ -134,21 +148,22 @@ function M._rebuild_dialog(name, active_idx)
         dlg = nil
     end
 
+    local has_pages = #chapters > page_size
     dlg = vlc.dialog("Navigation")
     widgets = {}
     active_view = "main"
     local input = M._get_input()
 
-    -- Row 1: active media summary + about + settings + refresh (7-column grid)
-    widgets.status_label = dlg:add_label(M._format_status_text(name), 1, 1, 4, 1)
-    dlg:add_button("ⓘ", M.open_about, 5, 1, 1, 1)
-    dlg:add_button("⚙", M.open_settings, 6, 1, 1, 1)
-    dlg:add_button("↻", M.refresh_all, 7, 1, 1, 1)
+    -- Row 1: active media summary + bookmarks + settings + refresh (5-column grid)
+    widgets.status_label = dlg:add_label(M._format_status_text(name), 1, 1, 2, 1)
+    dlg:add_button("★", M.open_bookmarks, 3, 1, 1, 1)
+    dlg:add_button("⚙", M.open_settings, 4, 1, 1, 1)
+    dlg:add_button("↻", M.refresh_all, 5, 1, 1, 1)
 
     -- Chapter rows: 1 full-width button per chapter on the current page
     local row = 2
     if #chapters == 0 then
-        dlg:add_label("(No chapters detected)", 1, row, 7, 1)
+        dlg:add_label("(No chapters detected)", 1, row, 5, 1)
         row = row + 1
     else
         local start_idx = (current_page - 1) * page_size + 1
@@ -158,50 +173,102 @@ function M._rebuild_dialog(name, active_idx)
             local title = M._truncate(chapters[idx].label, MAX_CHAPTER_CHARS)
             local label = string.format("%02d. %s", idx, title)
             local on_click = function() M._jump_to_chapter(chap_idx) end
-            dlg:add_button(label, on_click, 1, row, 7, 1)
+            dlg:add_button(label, on_click, 1, row, 5, 1)
             row = row + 1
         end
     end
 
-    -- Chapter & page navigation row: [◀ #01/13 ▶]  gap  [◀ Pg X/Y ▶]
+    -- Chapter & page nav row: [«] [◀] #01/13 [▶] [»] (cols 1 & 5 only if paginated)
     if #chapters > 0 then
-        dlg:add_button("◀", M.prev_chapter, 1, row, 1, 1)
+        if has_pages then
+            dlg:add_button("«", M.prev_page, 1, row, 1, 1)
+        end
+        dlg:add_button("◀", M.prev_chapter, 2, row, 1, 1)
         local chap_text = M._format_chapter_counter(active_idx)
-        widgets.chapter_label = dlg:add_label(chap_text, 2, row, 1, 1)
-        dlg:add_button("▶", M.next_chapter, 3, row, 1, 1)
-        if #chapters > page_size then
-            dlg:add_button("◀", M.prev_page, 5, row, 1, 1)
-            local page_text = string.format("Pg %d/%d", current_page, M._total_pages())
-            dlg:add_label(page_text, 6, row, 1, 1)
-            dlg:add_button("▶", M.next_page, 7, row, 1, 1)
+        widgets.chapter_label = dlg:add_label(chap_text, 3, row, 1, 1)
+        dlg:add_button("▶", M.next_chapter, 4, row, 1, 1)
+        if has_pages then
+            dlg:add_button("»", M.next_page, 5, row, 1, 1)
         end
         row = row + 1
     end
 
-    -- Speed row: preset1 preset2 − | 1x (centered above ▶ ❚❚) | + preset3 preset4
+    -- Speed readout + fine step row: centered on cols 2-4
+    dlg:add_button("−", function() M.step_rate(-rate_step) end, 2, row, 1, 1)
+    widgets.speed_label = dlg:add_label(M._format_speed_text(input), 3, row, 1, 1)
+    dlg:add_button("+", function() M.step_rate(rate_step) end, 4, row, 1, 1)
+    row = row + 1
+
+    -- Speed presets row: preset1 preset2 | 1x | preset3 preset4
     local p = speed_presets
     dlg:add_button(M._format_preset(p[1]), function() M.set_rate(p[1]) end, 1, row, 1, 1)
     dlg:add_button(M._format_preset(p[2]), function() M.set_rate(p[2]) end, 2, row, 1, 1)
-    dlg:add_button("−", function() M.step_rate(-rate_step) end, 3, row, 1, 1)
-    dlg:add_button("1x", function() M.set_rate(1.00) end, 4, row, 1, 1)
-    dlg:add_button("+", function() M.step_rate(rate_step) end, 5, row, 1, 1)
-    dlg:add_button(M._format_preset(p[3]), function() M.set_rate(p[3]) end, 6, row, 1, 1)
-    dlg:add_button(M._format_preset(p[4]), function() M.set_rate(p[4]) end, 7, row, 1, 1)
+    dlg:add_button("1x", function() M.set_rate(1.00) end, 3, row, 1, 1)
+    dlg:add_button(M._format_preset(p[3]), function() M.set_rate(p[3]) end, 4, row, 1, 1)
+    dlg:add_button(M._format_preset(p[4]), function() M.set_rate(p[4]) end, 5, row, 1, 1)
     row = row + 1
 
-    -- Transport row: -30s -10s  [gap]  ▶ ❚❚  [gap]  +10s +30s
+    -- Transport row: -30s -10s | ▶ ❚❚ | +10s +30s
     dlg:add_button("-30s", function() M.seek_by(-30) end, 1, row, 1, 1)
     dlg:add_button("-10s", function() M.seek_by(-10) end, 2, row, 1, 1)
-    dlg:add_button("▶ ❚❚", M.toggle_play_pause, 4, row, 1, 1)
-    dlg:add_button("+10s", function() M.seek_by(10) end, 6, row, 1, 1)
-    dlg:add_button("+30s", function() M.seek_by(30) end, 7, row, 1, 1)
+    dlg:add_button("▶ ❚❚", M.toggle_play_pause, 3, row, 1, 1)
+    dlg:add_button("+10s", function() M.seek_by(10) end, 4, row, 1, 1)
+    dlg:add_button("+30s", function() M.seek_by(30) end, 5, row, 1, 1)
     row = row + 1
 
-    -- Bottom row: Sub ✓ (1) + Subtitles (2-4) + buffer (5-6) + speed readout (7)
+    -- Bottom row: Sub ✓ (1) + Subtitles (2-3 + Pg X/Y in 5, or 2-5 without pages)
     dlg:add_button("Sub ✓", M.apply_subtitle, 1, row, 1, 1)
-    widgets.sub_dropdown = dlg:add_dropdown(2, row, 3, 1)
+    widgets.sub_dropdown = dlg:add_dropdown(2, row, has_pages and 2 or 4, 1)
     M._render_subtitles(input)
-    widgets.speed_label = dlg:add_label(M._format_speed_text(input), 7, row, 1, 1)
+    if has_pages then
+        local page_text = string.format("Pg %d/%d", current_page, M._total_pages())
+        dlg:add_label(page_text, 5, row, 1, 1)
+    end
+
+    if dlg.show then
+        pcall(dlg.show, dlg)
+    end
+end
+
+function M._build_bookmarks_dialog(status_msg)
+    local vlc = M._vlc()
+    if not (vlc and vlc.dialog) then
+        return
+    end
+    if dlg then
+        dlg:delete()
+        dlg = nil
+    end
+
+    dlg = vlc.dialog("Navigation - Bookmarks")
+    widgets = {}
+    active_view = "bookmarks"
+
+    dlg:add_button("← Back", M.return_from_bookmarks, 1, 1, 1, 1)
+    dlg:add_label("Add bookmark (.cap.txt)", 2, 1, 2, 1)
+    dlg:add_label(" ", 4, 1, 1, 1)
+
+    widgets.bm_input = dlg:add_text_input("", 1, 2, 3, 1)
+
+    local at_text = "At " .. M._format_hms(bookmark_seconds)
+    dlg:add_button("↻ Now", M.refresh_bookmark_time, 1, 3, 1, 1)
+    widgets.bm_time_label = dlg:add_label(at_text, 2, 3, 1, 1)
+    dlg:add_button("+ Add", M.add_bookmark, 3, 3, 1, 1)
+
+    local msg = status_msg or ""
+    if msg == "" and not bookmark_cap_path then
+        msg = "No local media file open."
+    elseif msg == "" and #bookmark_items == 0 and chapter_source == "vlc" then
+        msg = ".cap.txt overrides embedded."
+    end
+    widgets.bm_msg = dlg:add_label(msg, 1, 4, 3, 1)
+
+    if #bookmark_items > 0 then
+        dlg:add_label("Remove bookmark", 1, 5, 3, 1)
+        widgets.bm_dropdown = dlg:add_dropdown(1, 6, 3, 1)
+        M._render_bookmarks_dropdown()
+        dlg:add_button("Del", M.delete_bookmark, 3, 7, 1, 1)
+    end
 
     if dlg.show then
         pcall(dlg.show, dlg)
@@ -222,7 +289,8 @@ function M._build_settings_dialog()
     widgets = {}
     active_view = "settings"
 
-    dlg:add_label("Local preferences (navigation.conf)", 1, 1, 3, 1)
+    dlg:add_button("← Back", M.return_to_main, 1, 1, 1, 1)
+    dlg:add_label("Preferences (navigation.conf)", 2, 1, 2, 1)
 
     dlg:add_label("Chapters per page (1-50):", 1, 2, 2, 1)
     widgets.page_input = dlg:add_text_input(tostring(page_size), 3, 2, 1, 1)
@@ -235,36 +303,16 @@ function M._build_settings_dialog()
         M._format_presets(speed_presets), 3, 4, 1, 1
     )
 
-    dlg:add_button("← Back", M.return_to_main, 1, 5, 1, 1)
     dlg:add_button("Defaults", M.reset_settings_defaults, 2, 5, 1, 1)
     dlg:add_button("Save", M.save_settings, 3, 5, 1, 1)
     widgets.settings_msg = dlg:add_label("", 1, 6, 3, 1)
 
-    if dlg.show then
-        pcall(dlg.show, dlg)
-    end
-end
-
-function M._build_about_dialog()
-    local vlc = M._vlc()
-    if not (vlc and vlc.dialog) then
-        return
-    end
-    if dlg then
-        dlg:delete()
-        dlg = nil
-    end
-
-    dlg = vlc.dialog("Navigation - About")
-    widgets = {}
-    active_view = "about"
-
-    dlg:add_label("Navigation v" .. VERSION, 1, 1, 3, 1)
-    dlg:add_label("Chapters, speed & subtitles panel for VLC 3.x.", 1, 2, 3, 1)
-    dlg:add_label("Author: " .. AUTHOR .. "  |  License: " .. LICENSE, 1, 3, 3, 1)
-
-    dlg:add_button("← Back", M.return_to_main, 1, 4, 1, 1)
-    dlg:add_button("GitHub ↗", M.open_repo, 3, 4, 1, 1)
+    dlg:add_label("About", 1, 7, 3, 1)
+    local about_text = string.format(
+        "Navigation v%s · %s (%s)", VERSION, AUTHOR, LICENSE
+    )
+    dlg:add_label(about_text, 1, 8, 2, 1)
+    dlg:add_button("GitHub ↗", M.open_repo, 3, 8, 1, 1)
 
     if dlg.show then
         pcall(dlg.show, dlg)
@@ -279,6 +327,9 @@ function M.refresh_all()
     M._load_config()
     local input = M._get_input()
     local uri, name = M._get_item_info()
+    if uri ~= last_uri then
+        last_rate_pct = nil
+    end
     last_uri = uri
 
     M._load_chapters(input, uri)
@@ -294,12 +345,102 @@ function M.refresh_all()
     M._rebuild_dialog(name, active_idx)
 end
 
-function M.open_settings()
-    M._build_settings_dialog()
+function M.open_bookmarks()
+    local input = M._get_input()
+    local uri = M._get_item_info()
+    bookmark_cap_path = M._cap_path_from_uri(uri)
+    bookmark_seconds = M._get_current_seconds(input)
+    bookmark_items = bookmark_cap_path and M._parse_cap_file(bookmark_cap_path) or {}
+    M._build_bookmarks_dialog("")
 end
 
-function M.open_about()
-    M._build_about_dialog()
+function M.refresh_bookmark_time()
+    local input = M._get_input()
+    bookmark_seconds = M._get_current_seconds(input)
+    if widgets.bm_time_label then
+        widgets.bm_time_label:set_text("At " .. M._format_hms(bookmark_seconds))
+    end
+    if widgets.bm_msg then
+        widgets.bm_msg:set_text("Timestamp updated.")
+    end
+    M._update_dialog()
+end
+
+function M.add_bookmark()
+    if not bookmark_cap_path then
+        if widgets.bm_msg then
+            widgets.bm_msg:set_text("Open a local media file first.")
+            M._update_dialog()
+        end
+        return
+    end
+    local raw = ""
+    if widgets.bm_input then
+        local ok, txt = pcall(widgets.bm_input.get_text, widgets.bm_input)
+        if ok and txt then
+            raw = txt
+        end
+    end
+    local clean_title = M._trim(raw:gsub("[\r\n]+", " "))
+    if clean_title == "" then
+        clean_title = string.format("Bookmark %02d", #bookmark_items + 1)
+    end
+
+    local updated = {}
+    for i, item in ipairs(bookmark_items) do
+        updated[i] = item
+    end
+    updated[#updated + 1] = {
+        kind = "cap",
+        seconds = bookmark_seconds,
+        title = clean_title,
+        label = string.format("%s %s", M._format_time(bookmark_seconds), clean_title)
+    }
+    table.sort(updated, function(a, b) return a.seconds < b.seconds end)
+
+    if not M._write_cap_file(bookmark_cap_path, updated) then
+        if widgets.bm_msg then
+            widgets.bm_msg:set_text("Could not write .cap.txt file.")
+            M._update_dialog()
+        end
+        return
+    end
+    bookmark_items = M._parse_cap_file(bookmark_cap_path)
+    local msg = "Saved at " .. M._format_hms(bookmark_seconds)
+    M._build_bookmarks_dialog(msg)
+end
+
+function M.delete_bookmark()
+    if not (bookmark_cap_path and widgets.bm_dropdown and #bookmark_items > 0) then
+        return
+    end
+    local ok, selected_idx = pcall(widgets.bm_dropdown.get_value, widgets.bm_dropdown)
+    if not ok or type(selected_idx) ~= "number" or not bookmark_items[selected_idx] then
+        return
+    end
+    local updated = {}
+    for i, item in ipairs(bookmark_items) do
+        if i ~= selected_idx then
+            updated[#updated + 1] = item
+        end
+    end
+    if not M._write_cap_file(bookmark_cap_path, updated) then
+        if widgets.bm_msg then
+            widgets.bm_msg:set_text("Could not update .cap.txt file.")
+            M._update_dialog()
+        end
+        return
+    end
+    bookmark_items = M._parse_cap_file(bookmark_cap_path)
+    M._build_bookmarks_dialog("Bookmark deleted.")
+end
+
+function M.return_from_bookmarks()
+    M.refresh_all()
+end
+
+function M.open_settings()
+    M._build_settings_dialog()
 end
 
 function M.open_repo()
@@ -447,23 +588,22 @@ end
 function M.set_rate(target_rate)
     local input = M._get_input()
     if not input then
+        last_rate_pct = nil
         M._update_speed_label(nil)
         return
     end
-    local clamped = math.max(MIN_RATE, math.min(MAX_RATE, target_rate))
-    clamped = math.floor(clamped * 100 + 0.5) / 100
-    M._set_var(input, "rate", clamped)
-    M._update_speed_label(input, clamped)
+    M._set_rate_pct(input, M._to_rate_pct(target_rate))
 end
 
 function M.step_rate(delta)
     local input = M._get_input()
     if not input then
+        last_rate_pct = nil
         M._update_speed_label(nil)
         return
     end
-    local current = M._get_var(input, "rate") or 1.0
-    M.set_rate(current + delta)
+    local current_pct = M._resolve_rate_pct(input) or 100
+    M._set_rate_pct(input, current_pct + M._to_rate_pct(delta))
 end
 
 function M.seek_by(delta_seconds)
@@ -494,17 +634,17 @@ function M._load_chapters(input, uri)
         return
     end
 
-    chapters = M._load_embedded_chapters(input)
-    if #chapters > 0 then
-        chapter_source = "vlc"
-        return
-    end
-
     if uri then
         chapters = M._load_sidecar_chapters(uri)
         if #chapters > 0 then
             chapter_source = "cap"
+            return
         end
+    end
+
+    chapters = M._load_embedded_chapters(input)
+    if #chapters > 0 then
+        chapter_source = "vlc"
     end
 end
 
@@ -538,13 +678,43 @@ function M._load_embedded_chapters(input)
     return result
 end
 
-function M._load_sidecar_chapters(uri)
+function M._cap_path_from_uri(uri)
     local video_path = M._uri_to_path(uri)
     if not video_path then
+        return nil
+    end
+    return video_path:gsub("%.[^./\\]+$", "") .. ".cap.txt"
+end
+
+function M._load_sidecar_chapters(uri)
+    local cap_path = M._cap_path_from_uri(uri)
+    if not cap_path then
         return {}
     end
-    local cap_path = video_path:gsub("%.[^./\\]+$", "") .. ".cap.txt"
     return M._parse_cap_file(cap_path)
+end
+
+function M._write_cap_file(path, items)
+    if not path then
+        return false
+    end
+    if #items == 0 then
+        os.remove(path)
+        return true
+    end
+    table.sort(items, function(a, b) return (a.seconds or 0) < (b.seconds or 0) end)
+    local file = io.open(path, "w")
+    if not file then
+        return false
+    end
+    for _, item in ipairs(items) do
+        local title = M._trim((item.title or item.label or ""):gsub("[\r\n]+", " "))
+        if title ~= "" then
+            file:write(string.format("%s %s\n", M._format_hms(item.seconds), title))
+        end
+    end
+    file:close()
+    return true
 end
 
 function M._clean_subtitle_label(label, track_id, index)
@@ -593,14 +763,16 @@ function M._parse_cap_file(path)
                 end
             end
             if seconds and title then
+                local clean_title = M._trim(title)
                 local formatted = string.format(
                     "%s %s",
                     M._format_time(seconds),
-                    M._trim(title)
+                    clean_title
                 )
                 result[#result + 1] = {
                     kind = "cap",
                     seconds = seconds,
+                    title = clean_title,
                     label = formatted
                 }
             end
@@ -700,13 +872,13 @@ end
 
 function M._parse_speed_presets(raw)
     if type(raw) ~= "string" then
-        return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.75, 1.5, 2"
+        return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.8, 1.5, 2"
     end
     local parsed = {}
     for token in (raw .. ","):gmatch("([^,]*),") do
         local clean = M._trim(token):gsub("[xX]$", "")
         if clean == "" then
-            return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.75, 1.5, 2"
+            return nil, "Enter 4 speeds (0.25-4), e.g. 0.5, 0.8, 1.5, 2"
         end
         if clean:match("^[+-]") then
             return nil, "Use positive speeds (0.25-4), no +/- signs."
@@ -857,15 +1029,48 @@ function M._format_status_text(name)
     if not name or name == "" then
         return "No active media"
     end
-    local clean_name = M._truncate(name, MAX_STATUS_CHARS)
     if chapter_source == "cap" then
-        return clean_name .. " (.cap.txt)"
+        return M._truncate(name, MAX_STATUS_CHARS - 6) .. " (cap)"
     end
-    return clean_name
+    return M._truncate(name, MAX_STATUS_CHARS)
+end
+
+function M._to_rate_pct(rate)
+    if rate >= 0 then
+        return math.floor(rate * 100 + 0.5)
+    end
+    return -math.floor((-rate) * 100 + 0.5)
+end
+
+function M._resolve_rate_pct(input)
+    local actual = M._get_var(input, "rate")
+    if type(actual) ~= "number" or actual <= 0 then
+        return nil
+    end
+    if last_rate_pct
+        and math.abs(actual - (last_rate_pct / 100)) < RATE_SYNC_TOLERANCE then
+        return last_rate_pct
+    end
+    last_rate_pct = nil
+    return M._to_rate_pct(actual)
+end
+
+function M._set_rate_pct(input, target_pct)
+    local clamped_pct = math.max(MIN_RATE_PCT, math.min(MAX_RATE_PCT, target_pct))
+    last_rate_pct = clamped_pct
+    local rate = clamped_pct / 100
+    M._set_var(input, "rate", rate)
+    M._update_speed_label(input, rate)
 end
 
 function M._format_speed_text(input, rate_override)
-    local rate = rate_override or M._get_var(input, "rate")
+    local rate = rate_override
+    if not rate and input then
+        local pct = M._resolve_rate_pct(input)
+        if pct then
+            rate = pct / 100
+        end
+    end
     if type(rate) == "number" and rate > 0 then
         return string.format("%.2fx", rate)
     end
@@ -935,7 +1140,8 @@ function M._uri_to_path(uri)
     if not uri or not uri:match("^file://") then
         return nil
     end
-    local path = M._decode_uri(uri:gsub("^file://", ""))
+    local stripped = uri:gsub("^file://localhost/", "/"):gsub("^file://", "")
+    local path = M._decode_uri(stripped)
     return (path:gsub("^/([A-Za-z]:)", "%1"))
 end
 
@@ -950,6 +1156,32 @@ function M._decode_uri(uri)
     return (uri:gsub("%%(%x%x)", function(hex)
         return string.char(tonumber(hex, 16))
     end))
+end
+
+function M._render_bookmarks_dropdown()
+    if not widgets.bm_dropdown then
+        return
+    end
+    widgets.bm_dropdown:clear()
+    for i, item in ipairs(bookmark_items) do
+        widgets.bm_dropdown:add_value(M._truncate(item.label, MAX_BOOKMARK_CHARS), i)
+    end
+end
+
+function M._get_current_seconds(input)
+    local time_us = M._get_var(input, "time")
+    if type(time_us) == "number" and time_us >= 0 then
+        return math.floor(time_us / 1000000 + 0.5)
+    end
+    return 0
+end
+
+function M._format_hms(total_seconds)
+    local secs = math.max(0, math.floor((total_seconds or 0) + 0.5))
+    local hours = math.floor(secs / 3600)
+    local minutes = math.floor((secs % 3600) / 60)
+    local seconds = secs % 60
+    return string.format("%02d:%02d:%02d", hours, minutes, seconds)
 end
 
 function M._format_time(total_seconds)
